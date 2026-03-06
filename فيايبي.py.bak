@@ -1,0 +1,1813 @@
+import os
+import logging
+import asyncio
+import subprocess
+import random
+from pathlib import Path
+import re
+import shutil
+import zipfile
+import json
+
+try:
+    import requests
+except ImportError:
+    subprocess.check_call(["pip3", "install", "requests"])
+    import requests
+
+try:
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+except ImportError:
+    try:
+        subprocess.check_call(["pip3", "install", "python-telegram-bot"])
+        from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+    except Exception as e:
+        print("Failed to install python-telegram-bot:", str(e))
+        exit(0)
+
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
+
+try:
+    from telethon import TelegramClient, functions, errors, events, types
+    from telethon.tl.functions.channels import LeaveChannelRequest
+except ImportError:
+    try:
+        subprocess.check_call(["pip3", "install", "telethon"])
+        from telethon import TelegramClient, functions, errors, events, types
+        from telethon.tl.functions.channels import LeaveChannelRequest
+    except Exception as e:
+        print("Failed to install telethon:", str(e))
+        exit(0)
+
+from telethon.tl.functions.account import UpdateStatusRequest
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon.tl.functions.messages import GetMessagesViewsRequest
+from telethon.tl.functions.messages import SendReactionRequest
+from telethon.tl.functions.photos import UploadProfilePhotoRequest
+from telethon.tl.functions.account import UpdateProfileRequest
+from telethon.tl.functions.messages import GetHistoryRequest
+from telethon.tl.functions.payments import CheckGiftCodeRequest
+from telethon.tl.types import MessageActionGiftCode
+
+# ─── إعدادات ───────────────────────────────────────────────────
+API_ID = '22651991'
+API_HASH = 'ecad214ecff6a5cd90fc141d4e32f597'
+bot_token = "8357116228:AAGYJCGJodq28sjWKg3EMhe5R_Sc9nmNMLg"
+running_processes = {}
+clients = {}
+
+try:
+    with open("echo_data.json", "r") as json_file:
+        info = json.load(json_file)
+except FileNotFoundError:
+    info = {}
+
+if "token" not in info:
+    while True:
+        response = requests.get(f"https://api.telegram.org/bot{bot_token}/getme")
+        response_json = response.json()
+        if response_json.get("ok"):
+            info["token"] = bot_token
+            with open("echo_data.json", "w") as json_file:
+                json.dump(info, json_file)
+            break
+        else:
+            print("token is not correct!")
+else:
+    bot_token = info["token"]
+
+if "sudo" not in info:
+    info["sudo"] = 8356541681
+    info["admins"] = {}
+    with open("echo_data.json", "w") as json_file:
+        json.dump(info, json_file)
+
+logging.basicConfig(format="%(asctime)s %(name)s %(levelname)s %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logger = logging.getLogger(__name__)
+
+if not os.path.isdir("echo_ac"):
+    os.makedirs("echo_ac")
+
+what_need_to_do_echo = {}
+
+if "sleeptime" not in info:
+    info["sleeptime"] = 30
+if "banned" not in info:
+    info["banned"] = []
+if "notifications" not in info:
+    info["notifications"] = True
+if "notifications" not in info:
+    info["notifications"] = True
+
+# ─── دالة إرسال رسالة ───────────────────────────────────────────
+def send_msg(chat_id, text):
+    try:
+        requests.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
+            "chat_id": chat_id,
+            "text": text
+        })
+    except Exception as e:
+        print(f"send_msg error: {e}")
+
+# ─── دالة طلب keko.dev (تتعامل مع gzip تلقائياً) ────────────────
+import gzip as _gzip
+import zlib as _zlib
+import json as _json
+
+KEKO_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Accept": "application/json, text/plain, */*",
+    "Accept-Language": "en-US,en;q=0.9",
+    "Referer": "https://bot.keko.dev/",
+    "Origin": "https://bot.keko.dev",
+    "Connection": "keep-alive",
+    "sec-ch-ua": '"Chromium";v="122", "Not(A:Brand";v="24", "Google Chrome";v="122"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
+}
+
+def keko_get(url: str) -> dict:
+    """إرسال طلب GET لـ bot.keko.dev مع فك الضغط التلقائي وإرجاع dict"""
+    response = requests.get(url, timeout=15, headers=KEKO_HEADERS)
+    raw = response.content
+    # محاولة فك ضغط gzip
+    try:
+        raw = _gzip.decompress(raw)
+    except Exception:
+        try:
+            raw = _zlib.decompress(raw, 47)
+        except Exception:
+            pass
+    text = raw.decode('utf-8', errors='replace').strip()
+    if not text:
+        return {"ok": False, "msg": "empty_response"}
+    return _json.loads(text)
+
+# ─── إدارة المهام ───────────────────────────────────────────────
+def start_background_task(phone, bot_username, chat_id, send_to):
+    chat_id = str(chat_id)
+    phone = str(phone)
+    stop_background_task(phone, chat_id)
+    if chat_id not in running_processes:
+        running_processes[chat_id] = {}
+    task = asyncio.create_task(background_task(phone, bot_username, chat_id, send_to))
+    running_processes[chat_id][phone] = task
+
+def stop_background_task(phone, chat_id):
+    chat_id = str(chat_id)
+    phone = str(phone)
+    if chat_id in running_processes and phone in running_processes[chat_id]:
+        task = running_processes[chat_id][phone]
+        key = f"{phone}-{chat_id}"
+        if key in clients:
+            try:
+                loop = asyncio.get_event_loop()
+                if loop.is_running():
+                    loop.create_task(clients[key].disconnect())
+                else:
+                    loop.run_until_complete(clients[key].disconnect())
+            except Exception:
+                pass
+            del clients[key]
+        if not task.done():
+            task.cancel()
+        running_processes[chat_id].pop(phone, None)
+
+def stop_all_background_tasks(chat_id):
+    chat_id = str(chat_id)
+    if chat_id not in running_processes:
+        return
+    phones = list(running_processes[chat_id].keys())
+    for phone in phones:
+        stop_background_task(phone, chat_id)
+    running_processes.pop(chat_id, None)
+
+# ─── المهمة الرئيسية للتجميع ────────────────────────────────────
+async def background_task(phonex, bot_username, sudo, send_to):
+    global clients
+
+    # إشعار المالك عند بدء التجميع
+    if info.get("notifications", True):
+        try:
+            user_info_resp = requests.get(
+                f"https://api.telegram.org/bot{bot_token}/getChat",
+                json={"chat_id": sudo}, timeout=5
+            ).json().get("result", {})
+            username = user_info_resp.get("username", "")
+            first_name = user_info_resp.get("first_name", "")
+            username_str = f"@{username}" if username else "لا يوجد"
+            try:
+                directory_path = Path(f"echo_ac/{sudo}")
+                total_sessions = len([f for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')])
+            except Exception:
+                total_sessions = "؟"
+            notif_text = (
+                f"- بدأ تجميع جديد -\n\n"
+                f"المستخدم : {first_name}\n"
+                f"يوزر     : {username_str}\n"
+                f"ID       : {sudo}\n"
+                f"الرقم    : {phonex}\n"
+                f"البوت    : @{bot_username}\n"
+                f"الحسابات : {total_sessions}\n"
+                f"وقت البدء: {__import__('datetime').datetime.now().strftime('%Y-%m-%d %H:%M')}"
+            )
+            send_msg(info["sudo"], notif_text)
+        except Exception as e:
+            print(f"notification error: {e}")
+    # ─ إشعار المالك عند بدء تجميع جديد
+    if info.get("notifications", True) and str(sudo) != str(info.get("sudo")):
+        try:
+            import datetime as _dt
+            r = requests.get(
+                f"https://api.telegram.org/bot{bot_token}/getChat",
+                params={"chat_id": sudo}, timeout=5
+            ).json().get("result", {})
+            uname = f"@{r.get('username')}" if r.get("username") else "لا يوجد"
+            fname = r.get("first_name", str(sudo))
+            try:
+                ses_count = len([f for f in Path(f"echo_ac/{sudo}").iterdir() if f.name.endswith(".session")])
+            except Exception:
+                ses_count = "؟"
+            send_msg(info["sudo"],
+                "- تجميع جديد -\n\n"
+                f"الاسم    : {fname}\n"
+                f"يوزر     : {uname}\n"
+                f"ID       : {sudo}\n"
+                f"الرقم    : {phonex}\n"
+                f"البوت    : @{bot_username}\n"
+                f"حساباته  : {ses_count}\n"
+                f"الوقت    : {_dt.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+            )
+        except Exception as e:
+            print(f"notif error: {e}")
+    send_msg(sudo, f"⏳ جاري الاتصال بالرقم : {phonex}")
+
+    client_key = f"{phonex}-{sudo}"
+    clients[client_key] = TelegramClient(
+    f"echo_ac/{sudo}/{phonex}", API_ID, API_HASH, device_model="Developer : @U_1z4"
+    )
+    clientx = clients[client_key]
+
+    # ─ تسجيل handler لمشاهدة الرسائل تلقائياً
+    @clientx.on(events.NewMessage)
+    async def handle_new_message(event):
+        try:
+            if event.is_channel:
+                await clientx(GetMessagesViewsRequest(
+                    peer=event.chat_id,
+                    id=[event.message.id],
+                    increment=True
+                ))
+        except Exception:
+            pass
+
+    # ─ الاتصال والتحقق
+    try:
+        await clientx.connect()
+        await clientx(UpdateStatusRequest(offline=False))
+        if not await clientx.is_user_authorized():
+            send_msg(sudo, f"❌ الحساب غير مسجل : {phonex}")
+            await clientx.disconnect()
+            stop_background_task(phonex, sudo)
+            return
+    except Exception as e:
+        send_msg(sudo, f"❌ خطأ في الاتصال بالحساب : {phonex}\n{str(e)}")
+        try:
+            await clientx.disconnect()
+        except Exception:
+            pass
+        stop_background_task(phonex, sudo)
+        return
+
+    # ─ جلب معلومات الحساب
+    try:
+        me = await clientx.get_me()
+        user_id = me.id
+    except Exception as e:
+        send_msg(sudo, f"❌ فشل جلب معلومات الحساب : {phonex}\n{str(e)}")
+        await clientx.disconnect()
+        stop_background_task(phonex, sudo)
+        return
+
+    if send_to == "انا":
+        send_to = sudo
+    elif send_to == "حساب":
+        send_to = user_id
+
+    # ─ إرسال /start للبوت المستهدف
+    try:
+        await clientx.send_message(bot_username, '/start')
+        await asyncio.sleep(3)
+    except Exception as e:
+        send_msg(sudo, f"❌ فشل إرسال /start للبوت : {phonex}\n{str(e)}")
+        await clientx.disconnect()
+        stop_background_task(phonex, sudo)
+        return
+
+    # ─ محاولة تسجيل الدخول في API مع إعادة المحاولة
+    echo_token = None
+    for attempt in range(5):
+        try:
+            response_json = keko_get(f"https://bot.keko.dev/api/?login={user_id}&bot_username={bot_username}")
+            send_msg(sudo, f"🔍 رد API [{attempt+1}/5]: {str(response_json)[:300]}")
+            if response_json.get("ok"):
+                echo_token = response_json.get("token", "")
+                break
+            else:
+                msg = response_json.get("msg", "رد غير معروف")
+                send_msg(sudo, f"⚠️ المحاولة {attempt+1}/5 فشلت : {msg}\nانتظار 10 ثواني...")
+                await asyncio.sleep(10)
+                try:
+                    await clientx.send_message(bot_username, '/start')
+                    await asyncio.sleep(5)
+                except Exception:
+                    pass
+        except Exception as e:
+            send_msg(sudo, f"⚠️ خطأ في الاتصال بـ API المحاولة {attempt+1}/5 : {str(e)}")
+            await asyncio.sleep(10)
+
+    if not echo_token:
+        send_msg(sudo, f"❌ فشل تسجيل الدخول في API بعد 5 محاولات\nالرقم : {phonex}")
+        await clientx.disconnect()
+        stop_background_task(phonex, sudo)
+        return
+
+    send_msg(sudo, f"✅ تم تسجيل الدخول بنجاح\n• الرقم : {phonex}\n• إرسال النقاط إلى : {send_to}")
+
+    # ─ حلقة التجميع الرئيسية
+    while True:
+        try:
+            response_json = keko_get(f"https://bot.keko.dev/api/?token={echo_token}")
+        except Exception as e:
+            send_msg(sudo, f"⚠️ خطأ في جلب المهمة : {phonex}\n{str(e)}")
+            await asyncio.sleep(20)
+            continue
+
+        send_msg(sudo, f"🔍 مهمة API : {str(response_json)[:400]}")
+        if not response_json.get("ok"):
+            await asyncio.sleep(20)
+            continue
+
+        # مغادرة القنوات المنتهية
+        if response_json.get("canleave"):
+            for chat in response_json["canleave"]:
+                try:
+                    await clientx.delete_dialog(chat)
+                    send_msg(sudo, f"🚪 تم مغادرة : {chat} (انتهت المدة)\n• {phonex}")
+                    await asyncio.sleep(random.randint(3, 10))
+                except Exception as e:
+                    print(f"canleave error: {e}")
+
+        task_type = response_json.get("type", "")
+        task_return = response_json.get("return", "")
+
+        # ─ نوع رابط دعوة
+        if task_type == "link":
+            try:
+                tg_link = response_json.get("tg", "")
+                await clientx(ImportChatInviteRequest(tg_link))
+                await asyncio.sleep(random.randint(2, 5))
+                messages = await clientx.get_messages(int(task_return), limit=20)
+                MSG_IDS = [m.id for m in messages]
+                await asyncio.sleep(random.randint(2, 5))
+                await clientx(GetMessagesViewsRequest(
+                    peer=int(task_return), id=MSG_IDS, increment=True
+                ))
+                try:
+                    await clientx(SendReactionRequest(
+                        peer=int(task_return),
+                        msg_id=messages[0].id,
+                        big=True,
+                        add_to_recent=True,
+                        reaction=[types.ReactionEmoji(emoticon='👍')]
+                    ))
+                except Exception:
+                    pass
+            except errors.FloodWaitError as e:
+                timeoutt = e.seconds + random.randint(10, 60)
+                send_msg(sudo, f"⏱ حظر FloodWait {timeoutt} ثانية\n• {phonex}")
+                try:
+                    await clientx(UpdateStatusRequest(offline=True))
+                    await clientx.disconnect()
+                    await asyncio.sleep(timeoutt)
+                    await clientx.connect()
+                    await clientx(UpdateStatusRequest(offline=False))
+                except Exception as e:
+                    send_msg(sudo, f"❌ خطأ بعد الانتظار : {phonex}\n{str(e)}")
+                    stop_background_task(phonex, sudo)
+                    return
+                continue
+            except Exception as e:
+                timeoutt = random.randint(200, 400)
+                send_msg(sudo, f"⚠️ خطأ انضمام رابط، انتظار {timeoutt} ثانية\n{str(e)}\n• {phonex}")
+                await asyncio.sleep(timeoutt)
+                continue
+
+        # ─ نوع قناة عادية
+        else:
+            try:
+                await clientx(JoinChannelRequest(task_return))
+                await asyncio.sleep(random.randint(2, 5))
+                entity = await clientx.get_entity(task_return)
+                await asyncio.sleep(random.randint(2, 5))
+                messages = await clientx.get_messages(entity, limit=10)
+                await asyncio.sleep(random.randint(2, 5))
+                MSG_IDS = [m.id for m in messages]
+                await clientx(GetMessagesViewsRequest(
+                    peer=task_return, id=MSG_IDS, increment=True
+                ))
+                try:
+                    await clientx(SendReactionRequest(
+                        peer=task_return,
+                        msg_id=messages[0].id,
+                        big=True,
+                        add_to_recent=True,
+                        reaction=[types.ReactionEmoji(emoticon='👍')]
+                    ))
+                except Exception:
+                    pass
+            except errors.FloodWaitError as e:
+                timeoutt = e.seconds + random.randint(10, 60)
+                send_msg(sudo, f"⏱ حظر FloodWait {timeoutt} ثانية\n• {phonex}")
+                try:
+                    await clientx(UpdateStatusRequest(offline=True))
+                    await clientx.disconnect()
+                    await asyncio.sleep(timeoutt)
+                    await clientx.connect()
+                    await clientx(UpdateStatusRequest(offline=False))
+                except Exception as e:
+                    send_msg(sudo, f"❌ خطأ بعد الانتظار : {phonex}\n{str(e)}")
+                    stop_background_task(phonex, sudo)
+                    return
+                continue
+            except Exception as e:
+                timeoutt = random.randint(200, 400)
+                send_msg(sudo, f"⚠️ خطأ انضمام قناة، انتظار {timeoutt} ثانية\n{str(e)}\n• {phonex}")
+                try:
+                    await clientx(UpdateStatusRequest(offline=True))
+                    await clientx.disconnect()
+                    await asyncio.sleep(timeoutt)
+                    await clientx.connect()
+                    await clientx(UpdateStatusRequest(offline=False))
+                except Exception as e:
+                    send_msg(sudo, f"❌ خطأ بعد الانتظار : {phonex}\n{str(e)}")
+                    stop_background_task(phonex, sudo)
+                    return
+                continue
+
+        # ─ إبلاغ API بإتمام المهمة
+        try:
+            response_json = keko_get(f"https://bot.keko.dev/api/?token={echo_token}&to_id={send_to}&done={task_return}")
+        except Exception as e:
+            send_msg(sudo, f"⚠️ خطأ في إبلاغ API : {phonex}\n{str(e)}")
+            await asyncio.sleep(20)
+            continue
+
+        sleeptime = int(info.get("sleeptime", 30))
+        timeoutt = random.randint(sleeptime, int(sleeptime * 1.3) + 1)
+
+        if not response_json.get("ok"):
+            send_msg(sudo, f"⚠️ {response_json.get('msg', '')}\n• {phonex}")
+        else:
+            send_msg(sudo, f"✅ تم الاشتراك في قناة جديدة 👥\nمغادرة بعد : {response_json.get('timeout', '')} ثانية\n• التجميع يعمل 🤍")
+
+        # ─ انتظار بين المهام
+        try:
+            await clientx(UpdateStatusRequest(offline=True))
+            await clientx.disconnect()
+            await asyncio.sleep(timeoutt)
+            await clientx.connect()
+            await clientx(UpdateStatusRequest(offline=False))
+        except Exception as e:
+            send_msg(sudo, f"❌ خطأ في الانتظار بين المهام : {phonex}\n{str(e)}")
+            stop_background_task(phonex, sudo)
+            return
+
+# ─── دوال مساعدة ────────────────────────────────────────────────
+def contact_validate(text):
+    text = str(text)
+    if len(text) > 1 and text[0] == '+' and text[1:].isdigit():
+        return True
+    return False
+
+async def temp(client):
+    channel_username = 'Zqqqk'
+    channel = await client.get_entity(channel_username)
+    posts = await client(GetHistoryRequest(
+    peer=channel, limit=100, offset_date=None,
+    offset_id=0, max_id=0, min_id=0, add_offset=0, hash=0
+    ))
+    photo_posts = [p for p in posts.messages if p.media and p.media.photo]
+    random_photo_post = random.choice(photo_posts)
+    photo = await client.download_media(random_photo_post.media.photo)
+    pfile = await client.upload_file(photo)
+    await client(UploadProfilePhotoRequest(file=pfile))
+    caption = random_photo_post.message
+    first_name, bio = caption.split('\n', 1)
+    await client(UpdateProfileRequest(first_name=first_name, about=bio))
+
+async def delall(chat_id):
+    # أولاً: إيقاف جميع المهام الشغالة قبل الحذف
+    stop_all_background_tasks(str(chat_id))
+    await asyncio.sleep(1)
+    directory = f'echo_ac/{chat_id}'
+    for root, dirs, files in os.walk(directory):
+        for file in files:
+            file_path = os.path.join(root, file)
+            try:
+                os.remove(file_path)
+                requests.post(f"https://api.telegram.org/bot{bot_token}/sendMessage", json={
+                    "chat_id": chat_id,
+                    "text": f"تم حذف : {file}"
+                })
+            except Exception as e:
+                print(f"delall error: {e}")
+
+async def copynum(chat_id):
+    directory = f'echo_ac/{chat_id}'
+    zip_filename = f"{directory}.zip"
+    shutil.make_archive(directory, 'zip', directory)
+    await send_file_to_user(chat_id, zip_filename)
+
+async def send_file_to_user(chat_id, file_path):
+    with open(file_path, 'rb') as f:
+        requests.post(
+            f"https://api.telegram.org/bot{bot_token}/sendDocument",
+            data={"chat_id": chat_id, "caption": "نسخة احتياطية بجميع حساباتك 👥"},
+            files={"document": (file_path, f)}
+        )
+
+async def joinchn(id, chn):
+    directory_path = Path(f"echo_ac/{id}")
+    file_list = [f.name for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')]
+    for file in file_list:
+        file = file.replace('.session', '')
+        client = TelegramClient(f"echo_ac/{id}/{file}", API_ID, API_HASH, device_model="Developer : @U_1z4")
+        try:
+            await client.connect()
+            if not await client.is_user_authorized():
+                send_msg(id, f"الرقم : {file} غير صالح")
+                await client.disconnect()
+                continue
+            await client(JoinChannelRequest(chn))
+            send_msg(id, f"الرقم : {file}\nتم الانضمام إلى {chn}")
+            await client.disconnect()
+        except Exception as e:
+            print(f"joinchn error: {e}")
+            try:
+                await client.disconnect()
+            except Exception:
+                pass
+
+# ─── لوحة المفاتيح الرئيسية ─────────────────────────────────────
+def get_main_keyboard(is_sudo=False):
+    keyboard = [
+        [
+            InlineKeyboardButton("« اضافة رقم »", callback_data="addecho"),
+            InlineKeyboardButton("« حذف رقم »",   callback_data="delecho"),
+        ],
+        [
+            InlineKeyboardButton("« حساباتي »",          callback_data="myecho"),
+            InlineKeyboardButton("« تشغيل التجميع »",    callback_data="runall"),
+        ],
+        [
+            InlineKeyboardButton("« ايقاف التجميع »",    callback_data="stopall"),
+            InlineKeyboardButton("« تحويلات النقاط »",   callback_data="reloadcoin"),
+        ],
+        [
+            InlineKeyboardButton("« جلب المميز »",       callback_data="giftcode"),
+            InlineKeyboardButton("« اوامر المميز »",     callback_data="gifts"),
+        ],
+        [
+            InlineKeyboardButton("« تحويل تلمبر »",      callback_data="templer"),
+            InlineKeyboardButton("« ملف الارقام »",      callback_data="copynumper"),
+        ],
+        [
+            InlineKeyboardButton("« التحكم »",           callback_data="dellecho"),
+        ],
+    ]
+    if is_sudo:
+        keyboard.append([
+            InlineKeyboardButton("« لوحة الادمن »", callback_data="anaaaaa"),
+        ])
+    keyboard.append([
+        InlineKeyboardButton("« قناة البوت »", url="t.me/e1eee111"),
+    ])
+    return InlineKeyboardMarkup(keyboard)
+
+# ─── /start ─────────────────────────────────────────────────────
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global what_need_to_do_echo
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    # فحص الحظر
+    if str(chat_id) in [str(b) for b in info.get("banned", [])] and chat_id != str(info["sudo"]):
+        await update.message.reply_text("- تم حظرك من استخدام هذا البوت.")
+        return
+    if str(chat_id) in [str(b) for b in info.get("banned", [])]:
+        await update.message.reply_text("- تم حظرك من هذا البوت.")
+        return
+    if not os.path.isdir(f"echo_ac/{chat_id}"):
+        os.makedirs(f"echo_ac/{chat_id}")
+    what_need_to_do_echo[chat_id] = ""
+    is_sudo = chat_id == str(info["sudo"])
+    await update.message.reply_text(
+        "- Azak Fg VIP -\n- Update : V1 -\n\nDev : @e1eee111",
+        reply_markup=get_main_keyboard(is_sudo)
+    )
+
+# ─── معالج الرسائل ───────────────────────────────────────────────
+async def echoMaker(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global what_need_to_do_echo
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    is_sudo = chat_id == str(info["sudo"])
+    text = update.message.text or ""
+    if not is_sudo and str(chat_id) in [str(b) for b in info.get("banned", [])]:
+        return
+    # فحص الحظر
+    if not str(chat_id) == str(info["sudo"]) and str(chat_id) in [str(b) for b in info.get("banned", [])]:
+        return
+
+    if text.startswith("/run "):
+        filename = text.split(" ")[1]
+        what_need_to_do_echo[chat_id] = f"run:{filename}"
+        await update.message.reply_text(
+            f"ارسل يوزر البوت الذي تريد التجميع منه :\n• {filename}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]])
+        )
+        return
+
+    if text.startswith("/join "):
+        chn = text.split(" ")[1]
+        await update.message.reply_text("انتظر، جاري الانضمام...",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+        await joinchn(update.message.chat.id, chn)
+        return
+
+    if text.startswith("/stop "):
+        filename = text.split(" ")[1]
+        await update.message.reply_text(f"تم ايقاف : {filename}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+        stop_background_task(filename, chat_id)
+        return
+
+    if chat_id not in what_need_to_do_echo or not what_need_to_do_echo[chat_id]:
+        return
+
+    state = what_need_to_do_echo[chat_id]
+
+    # ─ حظر مستخدم
+    if state == "ban_user":
+        what_need_to_do_echo[chat_id] = ""
+        if not text.isdigit():
+            await update.message.reply_text("ارسل ID صحيح (ارقام فقط).",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]]))
+            return
+        if "banned" not in info:
+            info["banned"] = []
+        if text not in [str(b) for b in info["banned"]]:
+            info["banned"].append(text)
+            # إيقاف جلساته
+            stop_all_background_tasks(text)
+            with open("echo_data.json", "w") as f:
+                json.dump(info, f)
+            await update.message.reply_text(
+                f"- تم حظر المستخدم : {text}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]]))
+        else:
+            await update.message.reply_text(
+                f"- هذا المستخدم محظور مسبقاً : {text}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]]))
+        return
+
+    # ─ حظر مستخدم
+    if state == "ban_user":
+        what_need_to_do_echo[chat_id] = ""
+        if not text.strip().isdigit():
+            await update.message.reply_text("ارسل ID صحيح (ارقام فقط).",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]]))
+            return
+        if "banned" not in info:
+            info["banned"] = []
+        uid = text.strip()
+        if uid == str(info.get("sudo")):
+            await update.message.reply_text("- لا يمكن حظر المالك.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]]))
+            return
+        if uid not in [str(b) for b in info["banned"]]:
+            info["banned"].append(uid)
+            stop_all_background_tasks(uid)
+            with open("echo_data.json", "w") as f:
+                json.dump(info, f)
+            await update.message.reply_text(f"- تم حظر المستخدم : {uid}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]]))
+        else:
+            await update.message.reply_text(f"- هذا المستخدم محظور مسبقاً.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]]))
+        return
+
+    # ─ إضافة رقم
+    if state == "addecho":
+        if not contact_validate(text):
+            await update.message.reply_text("ارسل رقم صحيح بصيغة +XXXX",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+            return
+        client = TelegramClient(f"echo_ac/{chat_id}/{text}", API_ID, API_HASH, device_model="Developer : @U_1z4")
+        try:
+            await client.connect()
+            what_need_to_do_echo[f"{chat_id}:phone"] = text
+            eeecho = await client.send_code_request(text)
+            what_need_to_do_echo[f"{chat_id}:phone_code_hash"] = eeecho.phone_code_hash
+            await update.message.reply_text("تم إرسال رمز التحقق، أرسله هنا 💬",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+            what_need_to_do_echo[chat_id] = "echocode"
+        except Exception as e:
+            await client.log_out()
+            what_need_to_do_echo[chat_id] = ""
+            await update.message.reply_text(f"حدث خطأ: {str(e)}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+        await client.disconnect()
+
+    # ─ رمز التحقق
+    elif state == "echocode":
+        what_need_to_do_echo[chat_id] = "anthercode"
+        what_need_to_do_echo[f"{chat_id}code"] = text
+        await update.message.reply_text("أرسل رمز التحقق بخطوتين (إذا لم يكن هناك رمز أرسل أي شيء):")
+
+    # ─ كلمة المرور ثنائية
+    elif state == "anthercode":
+        client = TelegramClient(
+            f"echo_ac/{chat_id}/{what_need_to_do_echo[f'{chat_id}:phone']}",
+            API_ID, API_HASH, device_model="Developer : @U_1z4"
+        )
+        await client.connect()
+        try:
+            await client.sign_in(
+                phone=what_need_to_do_echo[f"{chat_id}:phone"],
+                code=what_need_to_do_echo[f"{chat_id}code"],
+                phone_code_hash=what_need_to_do_echo[f"{chat_id}:phone_code_hash"]
+            )
+            await update.message.reply_text(
+                f"✅ تم تسجيل الدخول : {what_need_to_do_echo[f'{chat_id}:phone']}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+            what_need_to_do_echo[chat_id] = ""
+        except errors.SessionPasswordNeededError:
+            try:
+                await client.sign_in(password=text)
+                await update.message.reply_text(
+                    f"✅ تم تسجيل الدخول : {what_need_to_do_echo[f'{chat_id}:phone']}",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+                what_need_to_do_echo[chat_id] = ""
+            except Exception as e:
+                await client.log_out()
+                what_need_to_do_echo[chat_id] = ""
+                await update.message.reply_text(f"❌ خطأ في كلمة المرور: {str(e)}",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+        except Exception as e:
+            await client.log_out()
+            what_need_to_do_echo[chat_id] = ""
+            await update.message.reply_text(f"❌ خطأ: {str(e)}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+        await client.disconnect()
+
+    # ─ وقت الانتظار
+    elif state == "sleeptime":
+        try:
+            info["sleeptime"] = int(text)
+            with open("echo_data.json", "w") as f:
+                json.dump(info, f)
+            await update.message.reply_text("✅ تم الحفظ.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+        except ValueError:
+            await update.message.reply_text("أرسل رقم صحيح فقط.")
+        what_need_to_do_echo[chat_id] = ""
+
+    # ─ حذف ادمن
+    elif state == "deladminecho":
+        what_need_to_do_echo[chat_id] = ""
+        if "admins" not in info:
+            info["admins"] = {}
+        if str(text) in info["admins"]:
+            del info["admins"][str(text)]
+            if os.path.isdir(f"echo_ac/{text}"):
+                try:
+                    os.rmdir(f"echo_ac/{text}")
+                except Exception:
+                    pass
+            stop_all_background_tasks(str(text))
+            with open("echo_data.json", "w") as f:
+                json.dump(info, f)
+            await update.message.reply_text("✅ تم حذف الادمن.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+        else:
+            await update.message.reply_text("❌ لا يوجد هذا الادمن.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+    # ─ اضافة ادمن
+    elif state == "addadminecho":
+        what_need_to_do_echo[chat_id] = ""
+        if "admins" not in info:
+            info["admins"] = {}
+        if not os.path.isdir(f"echo_ac/{text}"):
+            os.makedirs(f"echo_ac/{text}")
+        info["admins"][str(text)] = str(50)
+        with open("echo_data.json", "w") as f:
+            json.dump(info, f)
+        await update.message.reply_text(
+            "✅ تم إضافة ادمن جديد.\n• الحد الافتراضي: 50 حساب",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+    # ─ تعديل حد الادمن
+    elif state.startswith("setlimt:"):
+        admin = state.split(":")[1]
+        what_need_to_do_echo[chat_id] = ""
+        if "admins" not in info:
+            info["admins"] = {}
+        info["admins"][str(admin)] = str(text)
+        with open("echo_data.json", "w") as f:
+            json.dump(info, f)
+        await update.message.reply_text(f"✅ تم تعيين الحد للأدمن : {admin}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="myadminsecho")]]))
+
+    # ─ تشغيل الكل - الخطوة 1: يوزر البوت
+    elif state == "runall":
+        what_need_to_do_echo[f"{chat_id}code"] = text
+        what_need_to_do_echo[chat_id] = "runall2"
+        await update.message.reply_text(
+            "أرسل الآن إلى مَن تريد إرسال النقاط :\n\n• أرسل «انا» لإرسال النقاط إلى حسابك\n• أرسل «حساب» لإرسال النقاط إلى نفس الحساب\n• أو أرسل الـ ID مباشرة",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+    # ─ تشغيل الكل - الخطوة 2: المستلم
+    elif state == "runall2":
+        await update.message.reply_text("✅ تم بدء التجميع!",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+        directory_path = Path(f"echo_ac/{chat_id}")
+        file_list = list(set([f.name for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')]))
+        for filename in file_list:
+            filename = filename.split(".")[0]
+            start_background_task(filename, what_need_to_do_echo[f"{chat_id}code"], chat_id, text)
+        what_need_to_do_echo[chat_id] = ""
+
+    # ─ تشغيل رقم واحد - الخطوة 1: يوزر البوت
+    elif state.startswith("run:"):
+        filename = state.split(":")[1]
+        what_need_to_do_echo[f"{chat_id}code"] = text
+        what_need_to_do_echo[chat_id] = f"run2:{filename}"
+        await update.message.reply_text(
+            f"أرسل إلى مَن تريد إرسال النقاط :\n\n• أرسل «انا» لإرسال النقاط إلى حسابك\n• أرسل «حساب» لإرسال النقاط إلى نفس الحساب\n• أو أرسل الـ ID مباشرة\n\n• الرقم : {filename}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+    # ─ تشغيل رقم واحد - الخطوة 2: المستلم
+    elif state.startswith("run2:"):
+        filename = state.split(":")[1]
+        what_need_to_do_echo[chat_id] = ""
+        start_background_task(filename, what_need_to_do_echo[f"{chat_id}code"], chat_id, text)
+        await update.message.reply_text(f"✅ تم بدء التجميع!\n• {filename}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+# ─── معالج الأزرار ───────────────────────────────────────────────
+async def button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    global what_need_to_do_echo
+    query = update.callback_query
+    await query.answer()
+
+    if not query.message or query.message.chat.type != "private":
+        return
+    chat_id = str(query.message.chat.id)
+    
+    is_sudo = chat_id == str(info["sudo"])
+    # فحص الحظر
+    if not is_sudo and str(chat_id) in [str(b) for b in info.get("banned", [])]:
+        await query.answer("- تم حظرك من هذا البوت.", show_alert=True)
+        return
+    back_btn = [[InlineKeyboardButton("رجوع", callback_data="sudohome")]]
+
+    # ─ الرئيسية
+    if query.data == "sudohome":
+        what_need_to_do_echo[chat_id] = ""
+        await query.edit_message_text(
+            "- Azak Fg VIP -\n- Update : V1 -\n\nDev : @e1eee111",
+            reply_markup=get_main_keyboard(is_sudo)
+        )
+
+    # ─ اضافة رقم
+    elif query.data == "addecho":
+        if is_sudo:
+            what_need_to_do_echo[chat_id] = "addecho"
+            await query.edit_message_text("أرسل رقم الحساب :", reply_markup=InlineKeyboardMarkup(back_btn))
+        else:
+            directory_path = Path(f"echo_ac/{chat_id}")
+            file_list = list(set([f.name for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')]))
+            if len(file_list) <= int(info["admins"].get(chat_id, 50)):
+                what_need_to_do_echo[chat_id] = "addecho"
+                await query.edit_message_text("أرسل رقم الحساب :", reply_markup=InlineKeyboardMarkup(back_btn))
+            else:
+                await query.edit_message_text("❌ لا يمكنك إضافة المزيد من الحسابات!", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ حذف رقم
+    elif query.data == "delecho":
+        directory_path = Path(f"echo_ac/{chat_id}")
+        file_list = list(set([f.name for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')]))
+        keyboard = []
+        for filename in file_list:
+            fn = filename.split(".")[0]
+            keyboard.append([
+                InlineKeyboardButton(fn, callback_data=f"del:{fn}"),
+                InlineKeyboardButton("❌", callback_data=f"del:{fn}")
+            ])
+        keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")])
+        await query.edit_message_text("حساباتك :\n• اضغط ❌ للحذف", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif query.data.startswith("del:"):
+        filename = query.data.split(":")[1]
+        stop_background_task(filename, chat_id)
+        try:
+            client = TelegramClient(f"echo_ac/{chat_id}/{filename}", API_ID, API_HASH, device_model="Developer : @U_1z4")
+            await client.connect()
+            await client.log_out()
+            await client.disconnect()
+            await query.edit_message_text(f"✅ تم تسجيل الخروج من : {filename}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="delecho")]]))
+        except Exception:
+            try:
+                os.remove(f"echo_ac/{chat_id}/{filename}.session")
+            except Exception:
+                pass
+            await query.edit_message_text(f"✅ تم الحذف : {filename}",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="delecho")]]))
+
+    # ─ ارقامي
+    elif query.data == "myecho":
+        directory_path = Path(f"echo_ac/{chat_id}")
+        file_list = list(set([f.name for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')]))
+        if chat_id not in running_processes:
+            running_processes[chat_id] = {}
+        keyboard = [[
+            InlineKeyboardButton("▶️ تشغيل الكل", callback_data="runall"),
+            InlineKeyboardButton("⏹ ايقاف الكل", callback_data="stopall")
+        ]]
+        for filename in file_list:
+            fn = filename.split(".")[0]
+            if fn in running_processes[chat_id]:
+                keyboard.append([
+                    InlineKeyboardButton(fn, callback_data=f"stop:{fn}"),
+                    InlineKeyboardButton("✅ يعمل | اضغط لإيقاف", callback_data=f"stop:{fn}")
+                ])
+            else:
+                keyboard.append([
+                    InlineKeyboardButton(fn, callback_data=f"run:{fn}"),
+                    InlineKeyboardButton("❌ متوقف | اضغط للتشغيل", callback_data=f"run:{fn}")
+                ])
+        keyboard.append([InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")])
+        await query.edit_message_text(
+            "حساباتك :\n• ✅ = يعمل\n• ❌ = متوقف\n\nتشغيل رقم: /run +201211000000\nإيقاف: /stop +201211000000",
+            reply_markup=InlineKeyboardMarkup(keyboard))
+
+    # ─ تشغيل الكل
+    elif query.data == "runall":
+        what_need_to_do_echo[chat_id] = "runall"
+        await query.edit_message_text("أرسل يوزر البوت الذي تريد التجميع منه :", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ ايقاف الكل
+    elif query.data == "stopall":
+        stop_all_background_tasks(chat_id)
+        await query.edit_message_text("✅ تم إيقاف جميع الحسابات!", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ تشغيل رقم واحد
+    elif query.data.startswith("run:"):
+        what_need_to_do_echo[chat_id] = query.data
+        filename = query.data.split(":")[1]
+        await query.edit_message_text(f"أرسل يوزر البوت للتجميع منه :\n• {filename}", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ ايقاف رقم واحد
+    elif query.data.startswith("stop:"):
+        filename = query.data.split(":")[1]
+        stop_background_task(filename, chat_id)
+        await query.edit_message_text(f"✅ تم إيقاف : {filename}", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ التحكم
+    elif query.data == "dellecho":
+        what_need_to_do_echo[chat_id] = ""
+        keyboard = [
+            [InlineKeyboardButton("🚪 مغادرة كل القنوات", callback_data="leavechn")],
+            [
+                InlineKeyboardButton("🚪 مغادرة قناة", callback_data="leavechnel"),
+                InlineKeyboardButton("📥 انضمام لقناة", callback_data="joinchn"),
+            ],
+            [InlineKeyboardButton("⏱ سرعة التجميع", callback_data="sleeptime")],
+            [InlineKeyboardButton("🗑 حذف الحسابات", callback_data="delall")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")],
+        ]
+        await query.edit_message_text("قسم التحكم :", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    # ─ مغادرة القنوات
+    elif query.data == "leavechn":
+        await query.edit_message_text("جاري مغادرة القنوات...", reply_markup=InlineKeyboardMarkup(back_btn))
+        directory_path = Path(f"echo_ac/{chat_id}")
+        file_list = [f.name for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')]
+        for file in file_list:
+            file = file.replace('.session', '')
+            client = TelegramClient(f"echo_ac/{chat_id}/{file}", API_ID, API_HASH, device_model="Developer : @U_1z4")
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    send_msg(chat_id, f"الرقم : {file} غير صالح")
+                    await client.disconnect()
+                    continue
+                dialogs = await client.get_dialogs()
+                count = 0
+                for dialog in dialogs:
+                    if dialog.is_channel:
+                        try:
+                            await client(LeaveChannelRequest(dialog.entity))
+                            count += 1
+                        except Exception:
+                            pass
+                send_msg(chat_id, f"الرقم : {file}\nتم مغادرة {count} قناة")
+                await client.disconnect()
+            except Exception as e:
+                print(f"leavechn error: {e}")
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+    # ─ مغادرة قناة محددة (عبر الأمر /join)
+    elif query.data == "leavechnel":
+        await query.edit_message_text("أرسل الأمر:\n/join @username_channel", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ انضمام قناة
+    elif query.data == "joinchn":
+        await query.edit_message_text("أرسل الأمر:\n/join @username_channel", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ سرعة التجميع
+    elif query.data == "sleeptime":
+        what_need_to_do_echo[chat_id] = "sleeptime"
+        await query.edit_message_text(
+            f"أرسل عدد الثواني للانتظار بين كل اشتراك :\n• الحالي: {info.get('sleeptime', 30)} ثانية",
+            reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ حذف الحسابات
+    elif query.data == "delall":
+        await delall(chat_id)
+        await query.edit_message_text("✅ تم حذف جميع الحسابات.", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ النسخ الاحتياطي
+    elif query.data == "copynumper":
+        keyboard = [
+            [InlineKeyboardButton("📥 جلب نسخة احتياطية", callback_data="copynum")],
+            [InlineKeyboardButton("📤 رفع نسخة احتياطية", callback_data="userbackup")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")],
+        ]
+        await query.edit_message_text("قسم النسخة الاحتياطية :", reply_markup=InlineKeyboardMarkup(keyboard))
+
+    elif query.data == "copynum":
+        await copynum(chat_id)
+
+    elif query.data == "userbackup":
+        await query.edit_message_text("أرسل ملف النسخة الاحتياطية (.ZIP) 🚀", reply_markup=InlineKeyboardMarkup(back_btn))
+
+    # ─ تحويل تلمبر
+    elif query.data == "templer":
+        await query.edit_message_text("جاري تحويل التلمبر...", reply_markup=InlineKeyboardMarkup(back_btn))
+        directory_path = Path(f"echo_ac/{chat_id}")
+        file_list = [f.name for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')]
+        for file in file_list:
+            file = file.replace('.session', '')
+            client = TelegramClient(f"echo_ac/{chat_id}/{file}", API_ID, API_HASH, device_model="Developer : @U_1z4")
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    send_msg(chat_id, f"الرقم : {file} غير صالح")
+                    await client.disconnect()
+                    continue
+                await temp(client)
+                send_msg(chat_id, f"الرقم : {file}\n✅ تم التحويل تلمبر")
+                await client.disconnect()
+            except Exception as e:
+                print(f"templer error: {e}")
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+    # ─ جلب مميز
+    elif query.data == "giftcode":
+        await query.edit_message_text("جاري جلب روابط المميز...", reply_markup=InlineKeyboardMarkup(back_btn))
+        directory_path = Path(f"echo_ac/{chat_id}")
+        file_list = [f.name for f in directory_path.iterdir() if f.is_file() and f.name.endswith('.session')]
+        for file in file_list:
+            file = file.replace('.session', '')
+            client = TelegramClient(f"echo_ac/{chat_id}/{file}", API_ID, API_HASH, device_model="Developer : @U_1z4")
+            try:
+                await client.connect()
+                if not await client.is_user_authorized():
+                    send_msg(chat_id, f"الرقم : {file} غير صالح")
+                    await client.disconnect()
+                    continue
+                async for msg in client.iter_messages(777000):
+                    if isinstance(msg.action, MessageActionGiftCode):
+                        m = msg.action
+                        send_msg(chat_id, f"الرقم : {file}\nفاز بالسحب\nالمدة : {m.months}\nالرابط : https://t.me/giftcode/{m.slug}")
+                await client.disconnect()
+            except Exception as e:
+                print(f"giftcode error: {e}")
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+
+    # ─ اوامر المميز
+    elif query.data == "gifts":
+        keyboard = [
+            [InlineKeyboardButton("📥 انضمام لقناة", callback_data="joinchn")],
+            [
+                InlineKeyboardButton("🚪 مغادرة قناة", callback_data="leavechnel"),
+                InlineKeyboardButton("🚪 مغادرة القنوات", callback_data="leavechn"),
+            ],
+            [InlineKeyboardButton("🌟 جلب الروابط", callback_data="giftcode")],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")],
+        ]
+        await query.edit_message_text(
+            "قسم المميز :\n• انضم للقنوات ثم اجلب الروابط التي ربحتها الحسابات",
+            reply_markup=InlineKeyboardMarkup(keyboard))
+
+    # ─ تحويلات النقاط
+    elif query.data == "reloadcoin":
+        keyboard = [
+            [InlineKeyboardButton("▶️ تشغيل الكل", callback_data="runall")],
+            [
+                InlineKeyboardButton("⏹ ايقاف الكل", callback_data="stopall"),
+                InlineKeyboardButton("🗃 ارقامي", callback_data="myecho"),
+            ],
+            [InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")],
+        ]
+        await query.edit_message_text("اوامر تحويلات النقاط :", reply_markup=InlineKeyboardMarkup(keyboard))
+
+
+    # ══════════════════════════════════════════════════
+    # لوحة الادمن - للمالك فقط
+    # ══════════════════════════════════════════════════
+    elif query.data == "anaaaaa":
+        what_need_to_do_echo[chat_id] = ""
+        if not is_sudo:
+            await query.edit_message_text(
+                "- هذا القسم للمالك فقط.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="sudohome")]])
+            )
+            return
+        notif_status = "مفعل" if info.get("notifications", True) else "موقف"
+        keyboard = [
+            [
+                InlineKeyboardButton("اضافة ادمن",   callback_data="addadminecho"),
+                InlineKeyboardButton("حذف ادمن",     callback_data="deladminecho"),
+            ],
+            [
+                InlineKeyboardButton("قائمة الادمنية", callback_data="myadminsecho"),
+            ],
+            [
+                InlineKeyboardButton("حظر مستخدم",    callback_data="ban_user"),
+                InlineKeyboardButton("فك حظر",         callback_data="unban_user"),
+            ],
+            [
+                InlineKeyboardButton("المحظورون",      callback_data="banned_list"),
+            ],
+            [
+                InlineKeyboardButton(f"الاشعارات : {notif_status}", callback_data="toggle_notif"),
+            ],
+            [
+                InlineKeyboardButton("احصائيات البوت", callback_data="bot_stats"),
+            ],
+            [
+                InlineKeyboardButton("رجوع", callback_data="sudohome"),
+            ],
+        ]
+        await query.edit_message_text(
+            "- لوحة تحكم المالك -\n\nاختر الامر :",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+    # ─ اضافة ادمن
+    elif query.data == "addadminecho":
+        if not is_sudo:
+            return
+        what_need_to_do_echo[chat_id] = "addadminecho"
+        await query.edit_message_text(
+            "ارسل ID الادمن الجديد :",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]])
+        )
+
+    # ─ حذف ادمن
+    elif query.data == "deladminecho":
+        if not is_sudo:
+            return
+        what_need_to_do_echo[chat_id] = "deladminecho"
+        await query.edit_message_text(
+            "ارسل ID الادمن للحذف :",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]])
+        )
+
+    # ─ قائمة الادمنية
+    elif query.data == "myadminsecho":
+        if not is_sudo:
+            return
+        if "admins" not in info:
+            info["admins"] = {}
+        keyboard = []
+        for key, value in info["admins"].items():
+            keyboard.append([
+                InlineKeyboardButton(f"ID: {key}", callback_data=f"setlimt:{key}"),
+                InlineKeyboardButton(f"الحد: {value}", callback_data=f"setlimt:{key}"),
+            ])
+        if not keyboard:
+            keyboard.append([InlineKeyboardButton("لا يوجد ادمنية", callback_data="anaaaaa")])
+        keyboard.append([InlineKeyboardButton("رجوع", callback_data="anaaaaa")])
+        await query.edit_message_text(
+            "قائمة الادمنية :\n• اضغط على الصف لتعديل الحد :",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+    # ─ تعديل حد الادمن
+    elif query.data.startswith("setlimt:"):
+        if not is_sudo:
+            return
+        what_need_to_do_echo[chat_id] = query.data
+        admin = query.data.split(":")[1]
+        await query.edit_message_text(
+            f"ارسل عدد الحسابات المسموح لـ {admin} :",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="myadminsecho")]])
+        )
+
+    # ─ حظر مستخدم
+    elif query.data == "ban_user":
+        if not is_sudo:
+            return
+        what_need_to_do_echo[chat_id] = "ban_user"
+        await query.edit_message_text(
+            "ارسل ID المستخدم للحظر :\n• مثال : 123456789",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]])
+        )
+
+    # ─ فك الحظر - قائمة المحظورين
+    elif query.data == "unban_user":
+        if not is_sudo:
+            return
+        banned = info.get("banned", [])
+        if not banned:
+            await query.edit_message_text(
+                "لا يوجد محظورون.",
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]])
+            )
+            return
+        keyboard = []
+        for uid in banned:
+            keyboard.append([InlineKeyboardButton(f"فك حظر : {uid}", callback_data=f"do_unban:{uid}")])
+        keyboard.append([InlineKeyboardButton("رجوع", callback_data="anaaaaa")])
+        await query.edit_message_text(
+            "اختر من تريد فك حظره :",
+            reply_markup=InlineKeyboardMarkup(keyboard)
+        )
+
+    # ─ تنفيذ فك الحظر
+    elif query.data.startswith("do_unban:"):
+        if not is_sudo:
+            return
+        uid = query.data.split(":")[1]
+        if "banned" not in info:
+            info["banned"] = []
+        info["banned"] = [b for b in info["banned"] if str(b) != str(uid)]
+        with open("echo_data.json", "w") as f:
+            json.dump(info, f)
+        await query.edit_message_text(
+            f"- تم فك حظر : {uid}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]])
+        )
+
+    # ─ قائمة المحظورين
+    elif query.data == "banned_list":
+        if not is_sudo:
+            return
+        banned = info.get("banned", [])
+        if not banned:
+            text = "لا يوجد محظورون."
+        else:
+            lines_text = ["- قائمة المحظورين -\n"]
+            for uid in banned:
+                lines_text.append(f"  {uid}")
+            text = "\n".join(lines_text)
+        await query.edit_message_text(
+            text,
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("فك حظر", callback_data="unban_user")],
+                [InlineKeyboardButton("رجوع", callback_data="anaaaaa")],
+            ])
+        )
+
+    # ─ تفعيل/تعطيل الاشعارات
+    elif query.data == "toggle_notif":
+        if not is_sudo:
+            return
+        info["notifications"] = not info.get("notifications", True)
+        with open("echo_data.json", "w") as f:
+            json.dump(info, f)
+        status = "مفعل" if info["notifications"] else "موقف"
+        await query.edit_message_text(
+            f"- الاشعارات الان : {status}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]])
+        )
+
+    # ─ احصائيات البوت
+    elif query.data == "bot_stats":
+        if not is_sudo:
+            return
+        import datetime
+        total_users = 0
+        total_sessions_all = 0
+        total_running = 0
+        base = Path("echo_ac")
+        try:
+            user_dirs = [d for d in base.iterdir() if d.is_dir()]
+            total_users = len(user_dirs)
+            for ud in user_dirs:
+                try:
+                    sessions = len([f for f in ud.iterdir() if f.is_file() and f.name.endswith(".session")])
+                    total_sessions_all += sessions
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        for uid, procs in running_processes.items():
+            total_running += len(procs)
+        stats_text = (
+            "- احصائيات البوت -\n\n"
+            f"المستخدمون   : {total_users}\n"
+            f"الادمنية     : {len(info.get('admins', {}))}\n"
+            f"المحظورون    : {len(info.get('banned', []))}\n"
+            f"كل الحسابات  : {total_sessions_all}\n"
+            f"شغالة الان   : {total_running}\n"
+            f"سرعة التجميع : {info.get('sleeptime', 30)} ثانية\n"
+            f"الاشعارات    : {'مفعل' if info.get('notifications', True) else 'موقف'}\n"
+            f"الوقت        : {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}"
+        )
+        await query.edit_message_text(
+            stats_text,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("رجوع", callback_data="anaaaaa")]])
+        )
+
+# ─── أمر /status ─────────────────────────────────────────────────
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    
+    if chat_id not in running_processes or not running_processes[chat_id]:
+        await update.message.reply_text("📊 لا يوجد أي حساب يعمل حالياً.")
+        return
+
+    lines = ["📊 الحسابات النشطة :\n"]
+    for phone, task in running_processes[chat_id].items():
+        state = "✅ يعمل" if not task.done() else "⚠️ انتهى"
+        lines.append(f"• {phone} — {state}")
+
+    directory_path = Path(f"echo_ac/{chat_id}")
+    try:
+        all_sessions = list(set([
+            f.name.replace('.session', '')
+            for f in directory_path.iterdir()
+            if f.is_file() and f.name.endswith('.session')
+        ]))
+        stopped = [s for s in all_sessions if s not in running_processes.get(chat_id, {})]
+        if stopped:
+            lines.append("\n❌ حسابات متوقفة :")
+            for s in stopped:
+                lines.append(f"• {s}")
+    except Exception:
+        pass
+
+    lines.append(f"\n⏱ سرعة التجميع : {info.get('sleeptime', 30)} ثانية")
+    await update.message.reply_text("\n".join(lines),
+    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+
+# ─── أمر /list ───────────────────────────────────────────────────
+async def list_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    
+    directory_path = Path(f"echo_ac/{chat_id}")
+    try:
+        file_list = list(set([
+            f.name.replace('.session', '')
+            for f in directory_path.iterdir()
+            if f.is_file() and f.name.endswith('.session')
+        ]))
+    except Exception:
+        file_list = []
+
+    if not file_list:
+        await update.message.reply_text("📋 لا يوجد حسابات مسجلة.")
+        return
+
+    lines = [f"📋 قائمة الحسابات ({len(file_list)}) :\n"]
+    for phone in file_list:
+        is_running = phone in running_processes.get(chat_id, {})
+        mark = "✅" if is_running else "❌"
+        lines.append(f"{mark} {phone}")
+
+    await update.message.reply_text("\n".join(lines),
+    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+
+# ─── أمر /help ───────────────────────────────────────────────────
+async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    
+    help_text = (
+    "📖 الأوامر المتاحة :\n\n"
+    "/start — القائمة الرئيسية\n"
+    "/status — حالة الحسابات النشطة\n"
+    "/list — قائمة جميع الحسابات\n"
+    "/run +PHONE — تشغيل رقم معين\n"
+    "/stop +PHONE — إيقاف رقم معين\n"
+    "/stopall — إيقاف جميع الحسابات\n"
+    "/join @channel — انضمام لقناة\n"
+    "/sleep SECONDS — تغيير سرعة التجميع\n"
+    "/help — هذه القائمة\n\n"
+    "💡 مثال :\n"
+    "/run +9647801234567\n"
+    "/stop +9647801234567\n"
+    "/sleep 45"
+    )
+    await update.message.reply_text(help_text,
+    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+
+# ─── أمر /stopall ────────────────────────────────────────────────
+async def stopall_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    stop_all_background_tasks(chat_id)
+    await update.message.reply_text("✅ تم إيقاف جميع الحسابات.",
+    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+
+# ─── أمر /sleep ──────────────────────────────────────────────────
+async def sleep_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    if not context.args or not context.args[0].isdigit():
+        await update.message.reply_text("استخدام : /sleep SECONDS\nمثال : /sleep 45")
+        return
+    info["sleeptime"] = int(context.args[0])
+    with open("echo_data.json", "w") as f:
+        json.dump(info, f)
+    await update.message.reply_text(f"✅ تم تغيير سرعة التجميع إلى {context.args[0]} ثانية.")
+
+
+# ─── معالج رفع الملفات (نسخة احتياطية) ──────────────────────────
+async def file_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    
+    if not update.message.document:
+        return
+
+    doc = update.message.document
+    if not doc.file_name or not doc.file_name.endswith('.zip'):
+        await update.message.reply_text("❌ الملف ليس .zip")
+        return
+
+    await update.message.reply_text("📥 جاري تحميل الملف...")
+
+    try:
+        # تحميل الملف من تيليجرام
+        file = await context.bot.get_file(doc.file_id)
+        os.makedirs("backups", exist_ok=True)
+        backup_path = f"backups/{chat_id}_backup.zip"
+        await file.download_to_drive(backup_path)
+
+        await update.message.reply_text("📦 جاري فك الضغط واستعادة الجلسات...")
+
+        # فك الضغط
+        temp_dir = f"temp/{chat_id}"
+        os.makedirs(temp_dir, exist_ok=True)
+
+        with zipfile.ZipFile(backup_path, 'r') as zip_ref:
+            zip_ref.extractall(temp_dir)
+
+        # نقل ملفات الجلسة
+        user_dir = f"echo_ac/{chat_id}"
+        os.makedirs(user_dir, exist_ok=True)
+
+        count = 0
+        for root, dirs, files in os.walk(temp_dir):
+            for file_name in files:
+                if file_name.endswith('.session') or file_name.endswith('.session-journal'):
+                    src = os.path.join(root, file_name)
+                    dst = os.path.join(user_dir, file_name)
+                    shutil.move(src, dst)
+                    count += 1
+
+        # تنظيف
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        os.remove(backup_path)
+
+        await update.message.reply_text(
+            f"✅ تم استعادة النسخة الاحتياطية بنجاح!\n• عدد الجلسات : {count}",
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+    except zipfile.BadZipFile:
+        await update.message.reply_text("❌ الملف تالف أو ليس zip صحيح.")
+    except Exception as e:
+        await update.message.reply_text(f"❌ خطأ أثناء الاستعادة : {str(e)}")
+
+
+# ─── نظام لوق للأخطاء ────────────────────────────────────────────
+def log_error(context_info: str, error: Exception, chat_id: str = None):
+    """تسجيل الأخطاء في ملف وإرسالها للسودو إذا كانت حرجة"""
+    error_text = f"[ERROR] {context_info}: {type(error).__name__}: {str(error)}"
+    logger.error(error_text)
+
+    # حفظ في ملف لوق
+    try:
+        os.makedirs("logs", exist_ok=True)
+        with open("logs/errors.log", "a", encoding="utf-8") as f:
+            import datetime
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            f.write(f"[{timestamp}] {error_text}\n")
+    except Exception:
+        pass
+
+
+def log_info(message: str):
+    """تسجيل معلومات في ملف"""
+    logger.info(message)
+    try:
+        os.makedirs("logs", exist_ok=True)
+        with open("logs/activity.log", "a", encoding="utf-8") as f:
+            import datetime
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            f.write(f"[{timestamp}] {message}\n")
+    except Exception:
+        pass
+
+
+# ─── فحص صحة الجلسات ─────────────────────────────────────────────
+async def check_sessions(chat_id: str) -> dict:
+    """
+    يفحص جميع جلسات المستخدم ويرجع dict فيه:
+    - valid: قائمة الأرقام الصالحة
+    - invalid: قائمة الأرقام غير الصالحة
+    - running: قائمة الأرقام الشغالة
+    """
+    result = {"valid": [], "invalid": [], "running": []}
+    directory_path = Path(f"echo_ac/{chat_id}")
+
+    if not directory_path.exists():
+        return result
+
+    file_list = [
+    f.name.replace('.session', '')
+    for f in directory_path.iterdir()
+    if f.is_file() and f.name.endswith('.session')
+    ]
+
+    for phone in file_list:
+        if phone in running_processes.get(str(chat_id), {}):
+            result["running"].append(phone)
+            result["valid"].append(phone)
+            continue
+
+        client = TelegramClient(
+            f"echo_ac/{chat_id}/{phone}", API_ID, API_HASH,
+            device_model="Developer : @U_1z4"
+        )
+        try:
+            await client.connect()
+            if await client.is_user_authorized():
+                result["valid"].append(phone)
+            else:
+                result["invalid"].append(phone)
+            await client.disconnect()
+        except Exception as e:
+            log_error(f"check_sessions {phone}", e, chat_id)
+            result["invalid"].append(phone)
+
+    return result
+
+
+# ─── أمر /check ──────────────────────────────────────────────────
+async def check_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يفحص صحة جميع الجلسات ويعرض النتيجة"""
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    
+    await update.message.reply_text("🔍 جاري فحص الجلسات، انتظر...")
+
+    result = await check_sessions(chat_id)
+
+    lines = ["🔍 نتيجة فحص الجلسات :\n"]
+
+    if result["valid"]:
+        lines.append(f"✅ صالحة ({len(result['valid'])}) :")
+        for p in result["valid"]:
+            mark = "▶️" if p in result["running"] else "⏸"
+            lines.append(f"  {mark} {p}")
+
+    if result["invalid"]:
+        lines.append(f"\n❌ غير صالحة ({len(result['invalid'])}) :")
+        for p in result["invalid"]:
+            lines.append(f"  • {p}")
+
+    if not result["valid"] and not result["invalid"]:
+        lines.append("لا يوجد جلسات.")
+
+    await update.message.reply_text("\n".join(lines),
+    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+
+# ─── أمر /clean ──────────────────────────────────────────────────
+async def clean_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يحذف الجلسات غير الصالحة تلقائياً"""
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    
+    await update.message.reply_text("🧹 جاري فحص وتنظيف الجلسات الغير صالحة...")
+
+    result = await check_sessions(chat_id)
+
+    if not result["invalid"]:
+        await update.message.reply_text("✅ لا يوجد جلسات غير صالحة.")
+        return
+
+    removed = []
+    for phone in result["invalid"]:
+        try:
+            session_path = f"echo_ac/{chat_id}/{phone}.session"
+            journal_path = f"echo_ac/{chat_id}/{phone}.session-journal"
+            if os.path.exists(session_path):
+                os.remove(session_path)
+            if os.path.exists(journal_path):
+                os.remove(journal_path)
+            removed.append(phone)
+        except Exception as e:
+            log_error(f"clean_cmd remove {phone}", e, chat_id)
+
+    lines = [f"🧹 تم حذف {len(removed)} جلسة غير صالحة :\n"]
+    for p in removed:
+        lines.append(f"• {p}")
+
+    await update.message.reply_text("\n".join(lines),
+    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+
+# ─── أمر /info ───────────────────────────────────────────────────
+async def info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """يعرض معلومات البوت والإعدادات الحالية"""
+    if not update.message or update.message.chat.type != "private":
+        return
+    chat_id = str(update.message.chat.id)
+    
+    directory_path = Path(f"echo_ac/{chat_id}")
+    try:
+        total_sessions = len([
+            f for f in directory_path.iterdir()
+            if f.is_file() and f.name.endswith('.session')
+        ])
+    except Exception:
+        total_sessions = 0
+
+    active_tasks = len(running_processes.get(chat_id, {}))
+    total_admins = len(info.get("admins", {}))
+    sleeptime = info.get("sleeptime", 30)
+
+    is_sudo = chat_id == str(info["sudo"])
+    role = "👑 السودو" if is_sudo else "👨‍✈️ ادمن"
+
+    lines = [
+    "ℹ️ معلومات البوت :\n",
+    f"• دورك : {role}",
+    f"• إجمالي الحسابات : {total_sessions}",
+    f"• الحسابات النشطة : {active_tasks}",
+    f"• سرعة التجميع : {sleeptime} ثانية",
+    ]
+
+    if is_sudo:
+        lines.append(f"• عدد الادمنية : {total_admins}")
+
+    if not is_sudo:
+        limit = info.get("admins", {}).get(chat_id, "50")
+        lines.append(f"• حد الحسابات المسموح : {limit}")
+
+    await update.message.reply_text("\n".join(lines),
+    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 رجوع", callback_data="sudohome")]]))
+
+
+# ─── معالج الأخطاء العام ─────────────────────────────────────────
+async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """معالج أخطاء عام لمنع توقف البوت"""
+    logger.error("Exception while handling an update:", exc_info=context.error)
+    try:
+        log_error("global_error_handler", context.error)
+    except Exception:
+        pass
+
+
+# ─── فحص وإنشاء مجلدات ضرورية ───────────────────────────────────
+def ensure_directories():
+    """يتأكد من وجود جميع المجلدات الضرورية"""
+    dirs = ["echo_ac", "logs", "backups", "temp"]
+    for d in dirs:
+        if not os.path.isdir(d):
+            os.makedirs(d)
+            logger.info(f"Created directory: {d}")
+
+
+# ─── حفظ الحالة عند الإغلاق ──────────────────────────────────────
+def save_state():
+    """حفظ البيانات قبل الإغلاق"""
+    try:
+        with open("echo_data.json", "w", encoding="utf-8") as f:
+            json.dump(info, f, ensure_ascii=False, indent=2)
+        logger.info("State saved successfully.")
+    except Exception as e:
+        logger.error(f"Failed to save state: {e}")
+
+
+# ─── تحميل الحسابات النشطة عند البدء ────────────────────────────
+def load_active_sessions():
+    """
+    عند إعادة تشغيل البوت، يمكن استدعاء هذه الدالة
+    لإعادة تحميل الجلسات التي كانت تعمل (إذا أردت).
+    حالياً تقوم فقط بإنشاء مجلدات المستخدمين.
+    """
+    try:
+        base = Path("echo_ac")
+        if not base.exists():
+            return
+        for user_dir in base.iterdir():
+            if user_dir.is_dir():
+                user_id = user_dir.name
+                if user_id not in running_processes:
+                    running_processes[user_id] = {}
+                    logger.info(f"Loaded user directory: {user_id}")
+    except Exception as e:
+        logger.error(f"load_active_sessions error: {e}")
+
+
+# ─── main ────────────────────────────────────────────────────────
+def main() -> None:
+    global what_need_to_do_echo
+
+    # تهيئة
+    ensure_directories()
+    load_active_sessions()
+
+    application = Application.builder().token(bot_token).build()
+
+    # أوامر
+    application.add_handler(CommandHandler("start",   start))
+    application.add_handler(CommandHandler("status",  status_cmd))
+    application.add_handler(CommandHandler("list",    list_cmd))
+    application.add_handler(CommandHandler("help",    help_cmd))
+    application.add_handler(CommandHandler("stopall", stopall_cmd))
+    application.add_handler(CommandHandler("sleep",   sleep_cmd))
+    application.add_handler(CommandHandler("check",   check_cmd))
+    application.add_handler(CommandHandler("clean",   clean_cmd))
+    application.add_handler(CommandHandler("info",    info_cmd))
+
+    # ملفات (نسخة احتياطية)
+    application.add_handler(MessageHandler(filters.Document.ALL, file_handler))
+
+    # رسائل نصية
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, echoMaker))
+
+    # أزرار
+    application.add_handler(CallbackQueryHandler(button))
+
+    # معالج أخطاء عام
+    application.add_error_handler(error_handler)
+
+    logger.info("Bot started successfully.")
+    application.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+if __name__ == "__main__":
+    main()
+# @e1eee111 - @t8gtt
